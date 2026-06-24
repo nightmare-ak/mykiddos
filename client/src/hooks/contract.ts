@@ -1,46 +1,30 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-import {
-  rpc,
-  Contract,
-  TransactionBuilder,
-  Account,
-  Keypair,
-  scValToNative,
-  xdr,
-} from "@stellar/stellar-sdk";
+import { Client } from "contract";
 import freighter from "@stellar/freighter-api";
 import {
-  toScValAddress,
-  toScValU64,
-  toScValI128,
-  toScValBool,
-  scvToNative,
   getNetworkConfig,
-  type Network,
+  CONTRACT_ADDRESS,
+  ACTIVE_NETWORK,
 } from "@/lib/utils";
 
 // ─── Config ───────────────────────────────────────────────────────
 
-export let CONTRACT_ADDRESS = "";
-export function setContractAddress(addr: string) {
-  CONTRACT_ADDRESS = addr;
-}
+const { rpcUrl, networkPassphrase } = getNetworkConfig(ACTIVE_NETWORK);
 
-const NETWORK: Network = "testnet";
-const { rpcUrl, networkPassphrase } = getNetworkConfig(NETWORK);
-
-const server = new rpc.Server(rpcUrl);
-
-// ─── Simulation Source (for read-only calls when wallet not connected) ──
-let _simSource: Account | null = null;
-async function getSimSource(): Promise<Account> {
-  if (_simSource) return _simSource;
-  // Use a deterministic keypair for simulation
-  const kp = Keypair.random();
-  _simSource = new Account(kp.publicKey(), "0");
-  return _simSource;
+// Create the typed contract client once
+function createClient() {
+  if (!CONTRACT_ADDRESS) {
+    throw new Error(
+      "Contract address not set — deploy the contract and set NEXT_PUBLIC_CONTRACT_ADDRESS in .env",
+    );
+  }
+  return new Client({
+    contractId: CONTRACT_ADDRESS,
+    networkPassphrase,
+    rpcUrl,
+  });
 }
 
 // ─── Wallet ────────────────────────────────────────────────────────
@@ -97,7 +81,17 @@ export function useWallet() {
   return { wallet, loading, connect, checkConnection };
 }
 
-// ─── Contract Helpers ──────────────────────────────────────────────
+// ─── Signing Helper ────────────────────────────────────────────────
+
+/** Sign a transaction XDR string using Freighter and return the signed XDR. */
+async function signWithFreighter(txXdr: string): Promise<{ signedTxXdr: string }> {
+  const { signedTxXdr } = await freighter.signTransaction(txXdr, {
+    networkPassphrase,
+  });
+  return { signedTxXdr };
+}
+
+// ─── Contract Types ───────────────────────────────────────────────
 
 export interface GameData {
   player1: string;
@@ -107,172 +101,62 @@ export interface GameData {
   phase: number;
 }
 
-function parseGameFromScVal(val: xdr.ScVal): GameData {
-  const obj = scValToNative(val) as Record<string, any>;
-  return {
-    player1: String(obj.player1 ?? ""),
-    player2: obj.player2 ? String(obj.player2) : null,
-    token: String(obj.token ?? ""),
-    stake: BigInt(obj.stake ?? 0),
-    phase: Number(obj.phase ?? 0),
-  };
-}
-
-function getContract(): Contract {
-  if (!CONTRACT_ADDRESS) throw new Error("Contract address not set");
-  return new Contract(CONTRACT_ADDRESS);
-}
-
-async function getAccount(publicKey: string) {
-  try {
-    return await server.getAccount(publicKey);
-  } catch {
-    // For simulation, create a local account if the account doesn't exist
-    return new Account(publicKey, "0");
-  }
-}
-
-function extractRetval(
-  simResponse: rpc.Api.SimulateTransactionResponse,
-): xdr.ScVal | null {
-  if (rpc.Api.isSimulationError(simResponse)) {
-    throw new Error(simResponse.error);
-  }
-  // Success or restore response
-  const result = simResponse.result;
-  return result?.retval ?? null;
-}
-
 // ─── Read (Simulate) Calls ───────────────────────────────────────
 
 export async function getGame(
   gameId: bigint,
-  sourceKey?: string,
+  _sourceKey?: string,
 ): Promise<GameData> {
-  const contract = getContract();
-  const pubKey = sourceKey || (await getSimSource()).accountId();
-  const source = await getAccount(pubKey);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "100",
-    networkPassphrase,
-  })
-    .addOperation(contract.call("get_game", toScValU64(gameId)))
-    .setTimeout(300)
-    .build();
-
-  const simResponse = await server.simulateTransaction(tx);
-  const retval = extractRetval(simResponse);
-  if (!retval) throw new Error("Failed to get game: no return value");
-  return parseGameFromScVal(retval);
+  const client = createClient();
+  const tx = await client.get_game({ game_id: gameId });
+  const g = tx.result;
+  return {
+    player1: g.player1,
+    player2: g.player2 ?? null,
+    token: g.token,
+    stake: BigInt(g.stake),
+    phase: g.phase,
+  };
 }
 
 export async function getChoice(
   gameId: bigint,
   player: string,
-  sourceKey?: string,
+  _sourceKey?: string,
 ): Promise<boolean | null> {
-  const contract = getContract();
-  const pubKey = sourceKey || (await getSimSource()).accountId();
-  const source = await getAccount(pubKey);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "100",
-    networkPassphrase,
-  })
-    .addOperation(
-      contract.call("get_choice", toScValU64(gameId), toScValAddress(player)),
-    )
-    .setTimeout(300)
-    .build();
-
-  const simResponse = await server.simulateTransaction(tx);
-  const retval = extractRetval(simResponse);
-  if (!retval) return null;
-  try {
-    const v = scValToNative(retval);
-    return v === true ? true : v === false ? false : null;
-  } catch {
-    return null;
-  }
+  const client = createClient();
+  const tx = await client.get_choice({ game_id: gameId, player });
+  return tx.result ?? null;
 }
 
 // ─── Write Calls ─────────────────────────────────────────────────
-
-async function signAndSendTx(
-  publicKey: string,
-  txXdr: string,
-): Promise<string> {
-  const { signedTxXdr } = await freighter.signTransaction(txXdr, {
-    networkPassphrase,
-  });
-
-  const tx = TransactionBuilder.fromXDR(signedTxXdr, networkPassphrase);
-  const sendResponse = await server.sendTransaction(tx);
-
-  if (
-    sendResponse.status === "PENDING" ||
-    sendResponse.status === "DUPLICATE"
-  ) {
-    let status = await server.getTransaction(sendResponse.hash);
-    while (status.status === "NOT_FOUND") {
-      await new Promise((r) => setTimeout(r, 1000));
-      status = await server.getTransaction(sendResponse.hash);
-    }
-    if (status.status === "SUCCESS") {
-      return sendResponse.hash;
-    }
-    throw new Error(`Transaction failed: ${status.resultXdr}`);
-  }
-  throw new Error(`Send failed: ${JSON.stringify(sendResponse)}`);
-}
 
 export async function createGame(
   player1: string,
   token: string,
   stake: bigint,
 ): Promise<string> {
-  const contract = getContract();
-  const source = await getAccount(player1);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "10000",
-    networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "create_game",
-        toScValAddress(player1),
-        toScValAddress(token),
-        toScValI128(stake),
-      ),
-    )
-    .setTimeout(300)
-    .build();
-
-  const txXdr = tx.toXDR();
-  return signAndSendTx(player1, txXdr);
+  const client = createClient();
+  const tx = await client.create_game({ player1, token, stake });
+  // Simulate first, then sign and send the transaction
+  const result = await tx.signAndSend({
+    signTransaction: signWithFreighter,
+  });
+  if (result instanceof Error) throw result;
+  return (result as any).hash || "";
 }
 
 export async function joinGame(
   gameId: bigint,
   player2: string,
 ): Promise<string> {
-  const contract = getContract();
-  const source = await getAccount(player2);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "10000",
-    networkPassphrase,
-  })
-    .addOperation(
-      contract.call("join_game", toScValU64(gameId), toScValAddress(player2)),
-    )
-    .setTimeout(300)
-    .build();
-
-  const txXdr = tx.toXDR();
-  return signAndSendTx(player2, txXdr);
+  const client = createClient();
+  const tx = await client.join_game({ game_id: gameId, player2 });
+  const result = await tx.signAndSend({
+    signTransaction: signWithFreighter,
+  });
+  if (result instanceof Error) throw result;
+  return (result as any).hash || "";
 }
 
 export async function commitAction(
@@ -280,26 +164,18 @@ export async function commitAction(
   player: string,
   commitmentHex: string,
 ): Promise<string> {
-  const contract = getContract();
-  const source = await getAccount(player);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "10000",
-    networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "commit",
-        toScValU64(gameId),
-        toScValAddress(player),
-        xdr.ScVal.scvBytes(Buffer.from(commitmentHex, "hex")),
-      ),
-    )
-    .setTimeout(300)
-    .build();
-
-  const txXdr = tx.toXDR();
-  return signAndSendTx(player, txXdr);
+  const client = createClient();
+  const commitment = Buffer.from(commitmentHex, "hex");
+  const tx = await client.commit({
+    game_id: gameId,
+    player,
+    commitment,
+  });
+  const result = await tx.signAndSend({
+    signTransaction: signWithFreighter,
+  });
+  if (result instanceof Error) throw result;
+  return (result as any).hash || "";
 }
 
 export async function revealAction(
@@ -308,46 +184,32 @@ export async function revealAction(
   choice: boolean,
   secretHex: string,
 ): Promise<string> {
-  const contract = getContract();
-  const source = await getAccount(player);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "10000",
-    networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "reveal",
-        toScValU64(gameId),
-        toScValAddress(player),
-        toScValBool(choice),
-        xdr.ScVal.scvBytes(Buffer.from(secretHex, "hex")),
-      ),
-    )
-    .setTimeout(300)
-    .build();
-
-  const txXdr = tx.toXDR();
-  return signAndSendTx(player, txXdr);
+  const client = createClient();
+  const secret = Buffer.from(secretHex, "hex");
+  const tx = await client.reveal({
+    game_id: gameId,
+    player,
+    choice,
+    secret,
+  });
+  const result = await tx.signAndSend({
+    signTransaction: signWithFreighter,
+  });
+  if (result instanceof Error) throw result;
+  return (result as any).hash || "";
 }
 
 export async function resolveGame(
   gameId: bigint,
-  caller: string,
+  _caller: string,
 ): Promise<string> {
-  const contract = getContract();
-  const source = await getAccount(caller);
-
-  const tx = new TransactionBuilder(source, {
-    fee: "10000",
-    networkPassphrase,
-  })
-    .addOperation(contract.call("resolve", toScValU64(gameId)))
-    .setTimeout(300)
-    .build();
-
-  const txXdr = tx.toXDR();
-  return signAndSendTx(caller, txXdr);
+  const client = createClient();
+  const tx = await client.resolve({ game_id: gameId });
+  const result = await tx.signAndSend({
+    signTransaction: signWithFreighter,
+  });
+  if (result instanceof Error) throw result;
+  return (result as any).hash || "";
 }
 
 // ─── Crypto Helpers (for commit-reveal) ─────────────────────────

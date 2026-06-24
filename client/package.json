@@ -4,13 +4,14 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "cd packages/contract && npm run build && cd ../.. && next build",
     "start": "next start",
     "lint": "eslint"
   },
   "dependencies": {
     "@stellar/freighter-api": "^6.0.1",
     "@stellar/stellar-sdk": "^16.0.1",
+    "contract": "file:packages/contract",
     "next": "16.2.6",
     "react": "19.2.4",
     "react-dom": "19.2.4"
