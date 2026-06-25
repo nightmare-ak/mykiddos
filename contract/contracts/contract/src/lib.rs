@@ -27,6 +27,10 @@ impl Contract {
     pub fn create_game(env: Env, player1: Address, token: Address, stake: i128) -> u64 {
         player1.require_auth();
         assert!(stake > 0, "stake must be positive");
+        assert!(
+            token != env.current_contract_address(),
+            "token cannot be the contract itself"
+        );
         let id = next_id(&env);
         token::Client::new(&env, &token)
             .transfer(&player1, &env.current_contract_address(), &stake);
@@ -46,14 +50,19 @@ impl Contract {
 
     pub fn join_game(env: Env, game_id: u64, player2: Address) {
         player2.require_auth();
-        let mut game = get_game(&env, game_id);
+        let game = get_game(&env, game_id);
         assert!(game.phase == 0, "game not open");
         assert!(player2 != game.player1, "cannot join own game");
-        game.player2 = Some(player2.clone());
-        game.phase = 1;
-        token::Client::new(&env, &game.token)
-            .transfer(&player2, &env.current_contract_address(), &game.stake);
-        env.storage().instance().set(&DataKey::Game(game_id), &game);
+        assert!(
+            game.token != env.current_contract_address(),
+            "token cannot be the contract itself"
+        );
+        let mut g = game;
+        g.player2 = Some(player2.clone());
+        g.phase = 1;
+        token::Client::new(&env, &g.token)
+            .transfer(&player2, &env.current_contract_address(), &g.stake);
+        env.storage().instance().set(&DataKey::Game(game_id), &g);
     }
 
     pub fn commit(env: Env, game_id: u64, player: Address, commitment: BytesN<32>) {

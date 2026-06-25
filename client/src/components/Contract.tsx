@@ -13,6 +13,7 @@ import {
   createCommitment,
   type GameData,
 } from "@/hooks/contract";
+import { CONTRACT_ADDRESS } from "@/lib/utils";
 
 // ─── Phase Labels ─────────────────────────────────────────────────
 
@@ -36,13 +37,15 @@ const PHASE_COLORS: Record<number, string> = {
 
 export function CreateGameForm({ walletAddress }: { walletAddress: string }) {
   const [token, setToken] = useState(
-    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2Q2AT4X6Z6BICA2G6Q", // USDC on testnet
+    "CCVAKSTBZ4LHRW6OKOC7CNVQV245KPK3BGTS3TIX5GJ6RY4HHVLPNMW5", // TestToken deployed on testnet
   );
   const [stake, setStake] = useState("10");
   const [loading, setLoading] = useState(false);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [gameId, setGameId] = useState<bigint | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const tokenIsContract =
+    CONTRACT_ADDRESS && token.toLowerCase() === CONTRACT_ADDRESS.toLowerCase();
   const router = useRouter();
 
   const handleCreate = useCallback(async () => {
@@ -85,6 +88,14 @@ export function CreateGameForm({ walletAddress }: { walletAddress: string }) {
             className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm font-mono text-zinc-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
             placeholder="Contract address of the token"
           />
+          {tokenIsContract && (
+            <p className="mt-2 text-xs text-red-500 dark:text-red-400">
+              ⚠ The token address matches the game contract address. You must use a
+              separate token contract (e.g. a Stellar Asset Contract).
+              Using the game contract as the token will cause a &quot;Contract re-entry
+              is not allowed&quot; error.
+            </p>
+          )}
         </div>
 
         <div>
